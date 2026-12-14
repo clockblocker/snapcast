@@ -27,7 +27,7 @@
 #include "common/message/server_settings.hpp"
 #include "common/message/time.hpp"
 #include "config.hpp"
-#include "jsonrpcpp.hpp"
+#include "streamreader/control_error.hpp"
 
 // 3rd party headers
 
@@ -47,7 +47,7 @@ static constexpr auto LOG_TAG = "Server";
 
 
 Server::Server(boost::asio::io_context& io_context, ServerSettings serverSettings)
-    : io_context_(io_context), config_timer_(io_context), settings_(std::move(serverSettings)), request_factory_(*this)
+    : io_context_(io_context), config_timer_(io_context), settings_(std::move(serverSettings)), control_rpc_(*this)
 {
 }
 
@@ -64,9 +64,10 @@ void Server::onPropertiesChanged(const PcmStream* pcmStream, const Properties& p
     LOG(DEBUG, LOG_TAG) << "Properties changed, stream: " << pcmStream->getName() << ", properties: " << properties.toJson().dump(3) << "\n";
 
     // Send properties to all connected control clients
-    json notification =
-        jsonrpcpp::Notification("Stream.OnProperties", jsonrpcpp::Parameter("id", pcmStream->getId(), "properties", properties.toJson())).to_json();
-    controlServer_->send(notification.dump(), nullptr);
+    auto notification = snapcast::rpc::encodeNotification(
+        "Stream.OnProperties",
+        snapcast::rpc::StreamPropertiesNotification{.id = pcmStream->getId(), .properties = rfl::json::Raw::from_trusted_string(properties.toJson().dump())});
+    controlServer_->send(notification, nullptr);
 }
 
 
@@ -76,10 +77,10 @@ void Server::onStateChanged(const PcmStream* pcmStream, ReaderState state)
     // Notification: {"jsonrpc":"2.0","method":"Stream.OnUpdate","params":{"id":"stream 1","stream":{"id":"stream 1","status":"idle","uri":{"fragment":"","host":"","path":"/tmp/snapfifo","query":{"chunk_ms":"20","codec":"flac","name":"stream 1","sampleformat":"48000:16:2"},"raw":"pipe:///tmp/snapfifo?name=stream 1","scheme":"pipe"}}}}
     // clang-format on
     LOG(INFO, LOG_TAG) << "onStateChanged (" << pcmStream->getName() << "): " << state << "\n";
-    //	LOG(INFO, LOG_TAG) << pcmStream->toJson().dump(4);
-    json notification = jsonrpcpp::Notification("Stream.OnUpdate", jsonrpcpp::Parameter("id", pcmStream->getId(), "stream", pcmStream->toJson())).to_json();
-    controlServer_->send(notification.dump(), nullptr);
-    // cout << "Notification: " << notification.dump() << "\n";
+    auto notification = snapcast::rpc::encodeNotification(
+        "Stream.OnUpdate",
+        snapcast::rpc::StreamUpdateNotification{.id = pcmStream->getId(), .stream = rfl::json::Raw::from_trusted_string(pcmStream->toJson().dump())});
+    controlServer_->send(notification, nullptr);
 }
 
 
@@ -123,141 +124,141 @@ void Server::onDisconnect(StreamSession* streamSession)
             // Notification:
             // {"jsonrpc":"2.0","method":"Client.OnDisconnect","params":{"client":{"config":{"instance":1,"latency":0,"name":"","volume":{"muted":false,"percent":81}},"connected":false,"host":{"arch":"x86_64","ip":"192.168.0.54","mac":"00:21:6a:7d:74:fc","name":"T400","os":"Linux Mint 17.3 Rosa"},"id":"00:21:6a:7d:74:fc","lastSeen":{"sec":1488025523,"usec":814067},"snapclient":{"name":"Snapclient","protocolVersion":2,"version":"0.10.0"}},"id":"00:21:6a:7d:74:fc"}}
             // clang-format on
-            json notification =
-                jsonrpcpp::Notification("Client.OnDisconnect", jsonrpcpp::Parameter("id", clientInfo->id, "client", clientInfo->toJson())).to_json();
-            controlServer_->send(notification.dump());
-            // cout << "Notification: " << notification.dump() << "\n";
+            auto notification = snapcast::rpc::encodeNotification(
+                "Client.OnDisconnect", snapcast::rpc::ClientEventNotification{.id = clientInfo->id, .client = snapcast::rpc::toClientDto(*clientInfo)});
+            controlServer_->send(notification);
         }
     }
 }
 
 
-void Server::processRequest(const jsonrpcpp::request_ptr& request, AuthInfo& authinfo, const Request::OnResponse& on_response) const
+const ServerSettings& Server::getSettings() const
 {
-    auto req = request_factory_.getRequest(request->method());
-    if (req)
+    return settings_;
+}
+
+void Server::updateClientSettings(const ClientInfoPtr& client)
+{
+    session_ptr session = streamServer_->getStreamSession(client->id);
+    if (session != nullptr)
     {
-        try
-        {
-            if (req->hasPermission(authinfo))
-            {
-                req->execute(request, authinfo, on_response);
-            }
-            else
-            {
-                std::optional<jsonrpcpp::RequestException> e;
-                if (!authinfo.isAuthenticated())
-                    e.emplace(jsonrpcpp::Error("Unauthorized", 401), request->id());
-                else
-                    e.emplace(jsonrpcpp::Error("Forbidden", 403), request->id());
-                auto response = std::make_shared<jsonrpcpp::RequestException>(e.value());
-                on_response(std::move(response), nullptr);
-            }
-        }
-        catch (const jsonrpcpp::RequestException& e)
-        {
-            LOG(ERROR, LOG_TAG) << "Server::onMessageReceived JsonRequestException: " << e.to_json().dump() << ", message: " << request->to_json().dump()
-                                << "\n";
-            auto response = std::make_shared<jsonrpcpp::RequestException>(e);
-            on_response(std::move(response), nullptr);
-        }
-        catch (const exception& e)
-        {
-            LOG(ERROR, LOG_TAG) << "Server::onMessageReceived exception: " << e.what() << ", message: " << request->to_json().dump() << "\n";
-            auto response = std::make_shared<jsonrpcpp::InternalErrorException>(e.what(), request->id());
-            on_response(std::move(response), nullptr);
-        }
+        auto serverSettings = std::make_shared<msg::ServerSettings>();
+        serverSettings->setBufferMs(settings_.stream.bufferMs);
+        serverSettings->setVolume(client->config.volume.percent);
+        GroupPtr group = Config::instance().getGroupFromClient(client);
+        serverSettings->setMuted(client->config.volume.muted || (group && group->muted));
+        serverSettings->setLatency(client->config.latency);
+        session->send(serverSettings);
     }
+}
+
+void Server::assignClientStream(const std::string& client_id, const std::string& stream_id)
+{
+    PcmStreamPtr stream = streamManager_->getStream(stream_id);
+    session_ptr session = streamServer_->getStreamSession(client_id);
+    if (session && stream && (session->pcmStream() != stream))
+    {
+        session->send(stream->getHeader());
+        session->setPcmStream(stream);
+    }
+}
+
+void Server::clearClientStream(const std::string& client_id)
+{
+    session_ptr session = streamServer_->getStreamSession(client_id);
+    if (session)
+        session->setPcmStream(nullptr);
+}
+
+bool Server::hasStream(const std::string& id) const
+{
+    return streamManager_->getStream(id) != nullptr;
+}
+
+std::string Server::addStream(const std::string& uri)
+{
+    PcmStreamPtr stream = streamManager_->addStream(uri, PcmStream::Source::rpc);
+    if (stream == nullptr)
+        return {};
+    stream->start(); // We start the stream, otherwise it would be silent
+    return stream->getId();
+}
+
+bool Server::removeStream(const std::string& id)
+{
+    return streamManager_->removeStream(id);
+}
+
+rfl::json::Raw Server::getStreamsRaw() const
+{
+    return rfl::json::Raw::from_trusted_string(streamManager_->toJson().dump());
+}
+
+void Server::streamControl(const std::string& stream_id, const std::string& command, const std::optional<float>& value, StreamResultHandler&& handler)
+{
+    PcmStreamPtr stream = streamManager_->getStream(stream_id);
+    if (!stream)
+    {
+        handler({ControlErrc::internal_error, "Stream not found"});
+        return;
+    }
+
+    if (command == "setPosition")
+        stream->setPosition(std::chrono::milliseconds(static_cast<int>(value.value_or(0.0f) * 1000)), std::move(handler));
+    else if (command == "seek")
+        stream->seek(std::chrono::milliseconds(static_cast<int>(value.value_or(0.0f) * 1000)), std::move(handler));
+    else if (command == "next")
+        stream->next(std::move(handler));
+    else if (command == "previous")
+        stream->previous(std::move(handler));
+    else if (command == "pause")
+        stream->pause(std::move(handler));
+    else if (command == "playPause")
+        stream->playPause(std::move(handler));
+    else if (command == "stop")
+        stream->stop(std::move(handler));
+    else if (command == "play")
+        stream->play(std::move(handler));
     else
+        handler({ControlErrc::invalid_params, "Command '" + command + "' not supported"});
+}
+
+void Server::streamSetProperty(const std::string& stream_id, const std::string& property, const snapcast::rpc::StreamPropertyValue& value,
+                               StreamResultHandler&& handler)
+{
+    PcmStreamPtr stream = streamManager_->getStream(stream_id);
+    if (!stream)
     {
-        LOG(ERROR, LOG_TAG) << "Method not found: " << request->method() << "\n";
-        auto response = std::make_shared<jsonrpcpp::MethodNotFoundException>(request->id());
-        on_response(std::move(response), nullptr);
+        handler({ControlErrc::internal_error, "Stream not found"});
+        return;
     }
+
+    if (property == "loopStatus")
+        stream->setLoopStatus(std::get<LoopStatus>(value), std::move(handler));
+    else if (property == "shuffle")
+        stream->setShuffle(std::get<bool>(value), std::move(handler));
+    else if (property == "volume")
+        stream->setVolume(static_cast<uint16_t>(std::get<int16_t>(value)), std::move(handler));
+    else if (property == "mute")
+        stream->setMute(std::get<bool>(value), std::move(handler));
+    else if (property == "rate")
+        stream->setRate(std::get<float>(value), std::move(handler));
+    else
+        handler({ControlErrc::invalid_params, "Property '" + property + "' not supported"});
 }
 
 
 void Server::onMessageReceived(std::shared_ptr<ControlSession> controlSession, const std::string& message, const ResponseHandler& response_handler)
 {
-    // LOG(DEBUG, LOG_TAG) << "onMessageReceived: " << message << "\n";
     std::lock_guard<std::mutex> lock(Config::instance().getMutex());
-    jsonrpcpp::entity_ptr entity(nullptr);
-    try
+    control_rpc_.handleMessage(message, controlSession->authinfo,
+                               [this, controlSession, response_handler](const std::string& response, const std::string& notification)
     {
-        entity = jsonrpcpp::Parser::do_parse(message);
-        if (!entity)
-            return response_handler("");
-    }
-    catch (const jsonrpcpp::ParseErrorException& e)
-    {
-        return response_handler(e.to_json().dump());
-    }
-    catch (const std::exception& e)
-    {
-        return response_handler(jsonrpcpp::ParseErrorException(e.what()).to_json().dump());
-    }
-
-    jsonrpcpp::entity_ptr response(nullptr);
-    jsonrpcpp::notification_ptr notification(nullptr);
-    if (entity->is_request())
-    {
-        jsonrpcpp::request_ptr request = dynamic_pointer_cast<jsonrpcpp::Request>(entity);
-        processRequest(request, controlSession->authinfo,
-                       [this, controlSession, response_handler](const jsonrpcpp::entity_ptr& response, const jsonrpcpp::notification_ptr& notification)
-        {
-            // if (controlSession->authinfo.isAuthenticated())
-            // {
-            //     LOG(INFO, LOG_TAG) << "Request auth info - username: " << controlSession->authinfo->username()
-            //                        << ", valid: " << controlSession->authinfo->valid() << "\n";
-            // }
-            saveConfig();
-            ////cout << "Request:      " << request->to_json().dump() << "\n";
-            if (notification)
-            {
-                ////cout << "Notification: " << notification->to_json().dump() << "\n";
-                controlServer_->send(notification->to_json().dump(), controlSession.get());
-            }
-            if (response)
-            {
-                ////cout << "Response:     " << response->to_json().dump() << "\n";
-                return response_handler(response->to_json().dump());
-            }
-            return response_handler("");
-        });
-    }
-    else if (entity->is_batch())
-    {
-        /// Attention: this will only work as long as the response handler in processRequest is called synchronously. One way to do this is to remove the outer
-        /// loop and to call the next processRequest with
-        /// This is true for volume changes, which is the only batch request, but not for Control commands!
-        jsonrpcpp::batch_ptr batch = dynamic_pointer_cast<jsonrpcpp::Batch>(entity);
-        ////cout << "Batch: " << batch->to_json().dump() << "\n";
-        jsonrpcpp::Batch responseBatch;
-        jsonrpcpp::Batch notificationBatch;
-        for (const auto& batch_entity : batch->entities)
-        {
-            if (batch_entity->is_request())
-            {
-                jsonrpcpp::request_ptr request = dynamic_pointer_cast<jsonrpcpp::Request>(batch_entity);
-                processRequest(request, controlSession->authinfo,
-                               [controlSession, response_handler, &responseBatch, &notificationBatch](const jsonrpcpp::entity_ptr& response,
-                                                                                                      const jsonrpcpp::notification_ptr& notification)
-                {
-                    if (response != nullptr)
-                        responseBatch.add_ptr(response);
-                    if (notification != nullptr)
-                        notificationBatch.add_ptr(notification);
-                });
-            }
-        }
         saveConfig();
-        if (!notificationBatch.entities.empty())
-            controlServer_->send(notificationBatch.to_json().dump(), controlSession.get());
-        if (!responseBatch.entities.empty())
-            return response_handler(responseBatch.to_json().dump());
-        return response_handler("");
-    }
-    return response_handler("");
+        if (!notification.empty())
+            controlServer_->send(notification, controlSession.get());
+        response_handler(response);
+    });
 }
 
 
@@ -300,9 +301,10 @@ void Server::onMessageReceived(const std::shared_ptr<StreamSession>& streamSessi
 
         clientInfo->config.volume.percent = infoMsg.getVolume();
         clientInfo->config.volume.muted = infoMsg.isMuted();
-        jsonrpcpp::notification_ptr notification = make_shared<jsonrpcpp::Notification>(
-            "Client.OnVolumeChanged", jsonrpcpp::Parameter("id", streamSession->clientId, "volume", clientInfo->config.volume.toJson()));
-        controlServer_->send(notification->to_json().dump());
+        auto notification = snapcast::rpc::encodeNotification(
+            "Client.OnVolumeChanged",
+            snapcast::rpc::ClientVolumeChangedNotification{.id = streamSession->clientId, .volume = snapcast::rpc::toVolumeDto(clientInfo->config.volume)});
+        controlServer_->send(notification);
     }
     else if (baseMessage.type == message_type::kHello)
     {
@@ -408,18 +410,18 @@ void Server::onMessageReceived(const std::shared_ptr<StreamSession>& streamSessi
             // clang-format off
             // Notification: {"jsonrpc":"2.0","method":"Server.OnUpdate","params":{"server":{"groups":[{"clients":[{"config":{"instance":2,"latency":6,"name":"123 456","volume":{"muted":false,"percent":48}},"connected":true,"host":{"arch":"x86_64","ip":"127.0.0.1","mac":"00:21:6a:7d:74:fc","name":"T400","os":"Linux Mint 17.3 Rosa"},"id":"00:21:6a:7d:74:fc#2","lastSeen":{"sec":1488025796,"usec":714671},"snapclient":{"name":"Snapclient","protocolVersion":2,"version":"0.10.0"}}],"id":"4dcc4e3b-c699-a04b-7f0c-8260d23c43e1","muted":false,"name":"","stream_id":"stream 2"},{"clients":[{"config":{"instance":1,"latency":0,"name":"","volume":{"muted":false,"percent":100}},"connected":true,"host":{"arch":"x86_64","ip":"127.0.0.1","mac":"00:21:6a:7d:74:fc","name":"T400","os":"Linux Mint 17.3 Rosa"},"id":"00:21:6a:7d:74:fc","lastSeen":{"sec":1488025798,"usec":728305},"snapclient":{"name":"Snapclient","protocolVersion":2,"version":"0.10.0"}}],"id":"c5da8f7a-f377-1e51-8266-c5cc61099b71","muted":false,"name":"","stream_id":"stream 1"}],"server":{"host":{"arch":"x86_64","ip":"","mac":"","name":"T400","os":"Linux Mint 17.3 Rosa"},"snapserver":{"controlProtocolVersion":1,"name":"Snapserver","protocolVersion":1,"version":"0.10.0"}},"streams":[{"id":"stream 1","status":"idle","uri":{"fragment":"","host":"","path":"/tmp/snapfifo","query":{"chunk_ms":"20","codec":"flac","name":"stream 1","sampleformat":"48000:16:2"},"raw":"pipe:///tmp/snapfifo?name=stream 1","scheme":"pipe"}},{"id":"stream 2","status":"idle","uri":{"fragment":"","host":"","path":"/tmp/snapfifo","query":{"chunk_ms":"20","codec":"flac","name":"stream 2","sampleformat":"48000:16:2"},"raw":"pipe:///tmp/snapfifo?name=stream 2","scheme":"pipe"}}]}}}
             // clang-format on
-            json server = Config::instance().getServerStatus(streamManager_->toJson());
-            json notification = jsonrpcpp::Notification("Server.OnUpdate", jsonrpcpp::Parameter("server", server)).to_json();
-            controlServer_->send(notification.dump());
+            auto notification = snapcast::rpc::encodeNotification(
+                "Server.OnUpdate", snapcast::rpc::ServerUpdateNotification{.server = snapcast::rpc::buildServerStatusDto(getStreamsRaw())});
+            controlServer_->send(notification);
         }
         else
         {
             // clang-format off
             // Notification: {"jsonrpc":"2.0","method":"Client.OnConnect","params":{"client":{"config":{"instance":1,"latency":0,"name":"","volume":{"muted":false,"percent":81}},"connected":true,"host":{"arch":"x86_64","ip":"192.168.0.54","mac":"00:21:6a:7d:74:fc","name":"T400","os":"Linux Mint 17.3 Rosa"},"id":"00:21:6a:7d:74:fc","lastSeen":{"sec":1488025524,"usec":876332},"snapclient":{"name":"Snapclient","protocolVersion":2,"version":"0.10.0"}},"id":"00:21:6a:7d:74:fc"}}
             // clang-format on
-            json notification = jsonrpcpp::Notification("Client.OnConnect", jsonrpcpp::Parameter("id", client->id, "client", client->toJson())).to_json();
-            controlServer_->send(notification.dump());
-            // cout << "Notification: " << notification.dump() << "\n";
+            auto notification = snapcast::rpc::encodeNotification(
+                "Client.OnConnect", snapcast::rpc::ClientEventNotification{.id = client->id, .client = snapcast::rpc::toClientDto(*client)});
+            controlServer_->send(notification);
         }
         //		cout << Config::instance().getServerStatus(streamManager_->toJson()).dump(4) << "\n";
         //		cout << group->toJson().dump(4) << "\n";

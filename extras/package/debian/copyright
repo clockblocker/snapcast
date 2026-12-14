@@ -23,7 +23,6 @@ License: Expat
 
 Files: common/aixlog.hpp
        common/popl.hpp
-       server/jsonrpcpp.hpp
 Copyright: 2015-2019 Johannes Pohl
 License: Expat
 

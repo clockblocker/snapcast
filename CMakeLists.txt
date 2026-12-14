@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.14)
+cmake_minimum_required(VERSION 3.20)
 
 # find_package() uses uppercase <PackageName>_ROOT variables.
 if(POLICY CMP0144)
@@ -173,7 +173,8 @@ if(NOT ANDROID)
 endif()
 
 # Configure compiler options
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 include(${CMAKE_SOURCE_DIR}/cmake/TargetArch.cmake)
 target_architecture(HOST_ARCH)
@@ -413,6 +414,29 @@ endif()
 list(APPEND CMAKE_REQUIRED_INCLUDES "${INCLUDE_DIRS}")
 
 # include(${CMAKE_SOURCE_DIR}/cmake/SystemdService.cmake)
+
+if(BUILD_SERVER OR BUILD_TESTS)
+  include(FetchContent)
+  set(REFLECTCPP_BUILD_SHARED
+      OFF
+      CACHE BOOL "" FORCE)
+  set(REFLECTCPP_INSTALL
+      OFF
+      CACHE BOOL "" FORCE)
+  set(REFLECTCPP_JSON
+      ON
+      CACHE BOOL "" FORCE)
+  set(REFLECTCPP_USE_BUNDLED_DEPENDENCIES
+      ON
+      CACHE BOOL "" FORCE)
+  FetchContent_Declare(
+    reflectcpp
+    GIT_REPOSITORY https://github.com/clockblocker/reflect-cpp.git
+    GIT_TAG add-json-and-effect-rpc-support
+    GIT_SHALLOW TRUE
+    GIT_SUBMODULES "")
+  FetchContent_MakeAvailable(reflectcpp)
+endif()
 
 add_subdirectory(common)
 

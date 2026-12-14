@@ -26,7 +26,6 @@
 #include "common/sample_format.hpp"
 #include "common/stream_uri.hpp"
 #include "encoder/encoder.hpp"
-#include "jsonrpcpp.hpp"
 #include "properties.hpp"
 #include "server_settings.hpp"
 #include "stream_control.hpp"
@@ -220,13 +219,13 @@ protected:
 
     // script callbacks
     /// Request received from control script
-    void onControlRequest(const jsonrpcpp::Request& request);
+    void onControlRequest(const PluginRequest& request);
     /// Notification received from control script
-    void onControlNotification(const jsonrpcpp::Notification& notification);
+    void onControlNotification(const PluginNotification& notification);
     /// Log message received from control script via stderr
     void onControlLog(std::string line);
     /// Send request to stream control script
-    void sendRequest(const std::string& method, const jsonrpcpp::Parameter& params, ResultHandler&& handler);
+    void sendRequest(const std::string& method, std::optional<rfl::json::Raw> params, ResultHandler&& handler);
 
     /// Executor for synchronous IO
     boost::asio::strand<boost::asio::any_io_executor> strand_;

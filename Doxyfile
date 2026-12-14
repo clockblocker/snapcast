@@ -1047,7 +1047,6 @@ RECURSIVE              = YES
 EXCLUDE                = README.md \
                          common/json.hpp \
                          server/etc \
-                         server/jsonrpcpp.hpp \
                          common/popl.hpp \
                          common/aixlog.hpp
 

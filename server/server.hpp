@@ -25,7 +25,6 @@
 #include "common/queue.hpp"
 #include "control_requests.hpp"
 #include "control_server.hpp"
-#include "jsonrpcpp.hpp"
 #include "server_settings.hpp"
 #include "stream_server.hpp"
 #include "stream_session.hpp"
@@ -48,10 +47,8 @@ using session_ptr = std::shared_ptr<StreamSession>;
  * Receives and routes PcmStreams
  * Processes ControlSession messages
  */
-class Server : public StreamMessageReceiver, public ControlMessageReceiver, public PcmStream::Listener
+class Server : public StreamMessageReceiver, public ControlMessageReceiver, public PcmStream::Listener, private snapcast::rpc::ControlBackend
 {
-    friend class Request;
-
 public:
     /// c'tor
     Server(boost::asio::io_context& io_context, ServerSettings serverSettings);
@@ -84,7 +81,19 @@ private:
     void onResync(const PcmStream* pcmStream, double ms) override;
 
 private:
-    void processRequest(const jsonrpcpp::request_ptr& request, AuthInfo& authinfo, const Request::OnResponse& on_response) const;
+    /// Implementation of snapcast::rpc::ControlBackend
+    const ServerSettings& getSettings() const override;
+    void updateClientSettings(const ClientInfoPtr& client) override;
+    void assignClientStream(const std::string& client_id, const std::string& stream_id) override;
+    void clearClientStream(const std::string& client_id) override;
+    bool hasStream(const std::string& id) const override;
+    std::string addStream(const std::string& uri) override;
+    bool removeStream(const std::string& id) override;
+    rfl::json::Raw getStreamsRaw() const override;
+    void streamControl(const std::string& stream_id, const std::string& command, const std::optional<float>& value, StreamResultHandler&& handler) override;
+    void streamSetProperty(const std::string& stream_id, const std::string& property, const snapcast::rpc::StreamPropertyValue& value,
+                           StreamResultHandler&& handler) override;
+
     /// Save the server state deferred to prevent blocking and lower disk io
     /// @param deferred the delay after the last call to saveConfig
     void saveConfig(const std::chrono::milliseconds& deferred = std::chrono::seconds(2));
@@ -97,5 +106,5 @@ private:
     std::unique_ptr<ControlServer> controlServer_;
     std::unique_ptr<StreamServer> streamServer_;
     std::unique_ptr<StreamManager> streamManager_;
-    ControlRequestFactory request_factory_;
+    snapcast::rpc::ControlRpc control_rpc_;
 };

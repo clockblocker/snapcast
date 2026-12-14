@@ -1,6 +1,6 @@
 /***
     This file is part of snapcast
-    Copyright (C) 2014-2025  Johannes Pohl
+    Copyright (C) 2014-2026  Johannes Pohl
 
     This program is free software: you can redistribute it and/or modify
     it under the terms of the GNU General Public License as published by
@@ -18,457 +18,248 @@
 
 #pragma once
 
-
 // local headers
 #include "authinfo.hpp"
+#include "common/error_code.hpp"
 #include "config.hpp"
-#include "jsonrpcpp.hpp"
-#include "stream_server.hpp"
-#include "streamreader/stream_manager.hpp"
+#include "server_settings.hpp"
+#include "streamreader/properties.hpp"
 
 // 3rd party headers
+#include <rfl.hpp>
+#include <rfl/json.hpp>
+#include <rfl/rpc.hpp>
+#include <rfl/rpc/jsonrpc.hpp>
 
 // standard headers
+#include <array>
+#include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
+#include <variant>
 #include <vector>
 
-class Server;
+namespace snapcast::rpc
+{
 
-/// Base class of a Snapserver control request
-class Request
+// ============================================================================
+// Reflected JSON-RPC 2.0 Request Parameter DTOs
+// ============================================================================
+
+struct IdParams { std::string id; };
+struct VolumePatch { std::optional<uint16_t> percent; std::optional<bool> muted; };
+struct ClientSetVolumeParams { std::string id; VolumePatch volume; };
+struct ClientSetLatencyParams { std::string id; int latency = 0; };
+struct ClientSetNameParams { std::string id; std::string name; };
+struct GroupSetNameParams { std::string id; std::string name; };
+struct GroupSetMuteParams { std::string id; bool mute = false; };
+struct GroupSetStreamParams { std::string id; std::string stream_id; };
+struct GroupSetClientsParams { std::string id; std::vector<std::string> clients; };
+struct StreamSetPositionParams { float position = 0.0f; };
+struct StreamSeekParams { float offset = 0.0f; };
+struct StreamControlParams { std::string id; std::string command; std::optional<rfl::json::Raw> params; };
+struct StreamSetPropertyParams { std::string id; std::string property; rfl::json::Raw value; };
+struct StreamAddParams { std::string streamUri; };
+struct ServerAuthenticateParams { std::string scheme; std::string param; };
+
+// ============================================================================
+// Reflected JSON-RPC 2.0 Model & Result DTOs
+// ============================================================================
+
+struct VolumeDto { bool muted = false; uint16_t percent = 100; };
+struct HostDto { std::string arch; std::string ip; std::string mac; std::string name; std::string os; };
+struct SnapclientDto { std::string name; int protocolVersion = 1; std::string version; };
+struct SnapserverDto { int controlProtocolVersion = 1; std::string name; int protocolVersion = 1; std::string version; };
+struct LastSeenDto { int64_t sec = 0; int64_t usec = 0; };
+struct ClientConfigDto { size_t instance = 1; int32_t latency = 0; std::string name; VolumeDto volume; };
+
+struct ClientDto
+{
+    ClientConfigDto config;
+    bool connected = false;
+    HostDto host;
+    std::string id;
+    LastSeenDto lastSeen;
+    SnapclientDto snapclient;
+};
+
+struct GroupDto
+{
+    std::vector<ClientDto> clients;
+    std::string id;
+    bool muted = false;
+    std::string name;
+    std::string stream_id;
+};
+
+struct ServerHostDto { HostDto host; SnapserverDto snapserver; };
+struct ServerStatusDto { std::vector<GroupDto> groups; ServerHostDto server; rfl::json::Raw streams; };
+
+struct ClientStatusResult { ClientDto client; };
+struct VolumeResult { VolumeDto volume; };
+struct LatencyResult { int latency = 0; };
+struct NameResult { std::string name; };
+struct GroupStatusResult { GroupDto group; };
+struct MuteResult { bool mute = false; };
+struct StreamIdResult { std::string stream_id; };
+struct ServerStatusResult { ServerStatusDto server; };
+struct IdResult { std::string id; };
+struct RpcVersionResult { int major = 23; int minor = 0; int patch = 0; };
+
+struct RpcCommandParamDesc { std::string parameter; std::string description; std::string type; };
+
+struct RpcCommandDesc
+{
+    std::string description;
+    rfl::Rename<"return", std::optional<std::array<std::string, 2>>> return_val = std::nullopt;
+    std::optional<std::vector<RpcCommandParamDesc>> parameters = std::nullopt;
+};
+
+struct RpcCommandRequires { bool authentication = true; bool authorization = true; };
+
+struct RpcCommandInfo
+{
+    std::string method;
+    bool hasPermission = false;
+    rfl::Rename<"requires", RpcCommandRequires> req;
+    RpcCommandDesc description;
+};
+
+struct GetRpcCommandsResult { std::vector<RpcCommandInfo> commands; };
+
+// ============================================================================
+// Reflected JSON-RPC 2.0 Outgoing Notification DTOs
+// ============================================================================
+
+struct ClientEventNotification { std::string id; ClientDto client; };
+struct ClientVolumeChangedNotification { std::string id; VolumeDto volume; };
+struct ClientLatencyChangedNotification { std::string id; int latency = 0; };
+struct ClientNameChangedNotification { std::string id; std::string name; };
+struct GroupNameChangedNotification { std::string id; std::string name; };
+struct GroupMuteNotification { std::string id; bool mute = false; };
+struct GroupStreamChangedNotification { std::string id; std::string stream_id; };
+struct StreamUpdateNotification { std::string id; rfl::json::Raw stream; };
+struct StreamPropertiesNotification { std::string id; rfl::json::Raw properties; };
+struct ServerUpdateNotification { ServerStatusDto server; };
+
+/// Convert Snapcast model objects into reflected JSON-RPC DTOs (zero nlohmann::json).
+VolumeDto toVolumeDto(const Volume& volume);
+ClientDto toClientDto(const ClientInfo& client);
+GroupDto toGroupDto(const Group& group);
+ServerStatusDto buildServerStatusDto(rfl::json::Raw streams);
+
+// ============================================================================
+// Declarative rfl::rpc::Procedure Contracts & API Group
+// ============================================================================
+
+using ClientGetStatusProc = rfl::rpc::Procedure<"Client.GetStatus", IdParams, ClientStatusResult>;
+using ClientSetVolumeProc = rfl::rpc::Procedure<"Client.SetVolume", ClientSetVolumeParams, VolumeResult>;
+using ClientSetLatencyProc = rfl::rpc::Procedure<"Client.SetLatency", ClientSetLatencyParams, LatencyResult>;
+using ClientSetNameProc = rfl::rpc::Procedure<"Client.SetName", ClientSetNameParams, NameResult>;
+
+using GroupGetStatusProc = rfl::rpc::Procedure<"Group.GetStatus", IdParams, GroupStatusResult>;
+using GroupSetNameProc = rfl::rpc::Procedure<"Group.SetName", GroupSetNameParams, NameResult>;
+using GroupSetMuteProc = rfl::rpc::Procedure<"Group.SetMute", GroupSetMuteParams, MuteResult>;
+using GroupSetStreamProc = rfl::rpc::Procedure<"Group.SetStream", GroupSetStreamParams, StreamIdResult>;
+using GroupSetClientsProc = rfl::rpc::Procedure<"Group.SetClients", GroupSetClientsParams, ServerStatusResult>;
+
+using StreamControlProc = rfl::rpc::Procedure<"Stream.Control", StreamControlParams, std::string>;
+using StreamSetPropertyProc = rfl::rpc::Procedure<"Stream.SetProperty", StreamSetPropertyParams, std::string>;
+using StreamAddStreamProc = rfl::rpc::Procedure<"Stream.AddStream", StreamAddParams, IdResult>;
+using StreamRemoveStreamProc = rfl::rpc::Procedure<"Stream.RemoveStream", IdParams, IdResult>;
+
+using ServerGetRpcVersionProc = rfl::rpc::Procedure<"Server.GetRPCVersion", rfl::Nothing, RpcVersionResult>;
+using ServerGetStatusProc = rfl::rpc::Procedure<"Server.GetStatus", rfl::Nothing, ServerStatusResult>;
+using ServerDeleteClientProc = rfl::rpc::Procedure<"Server.DeleteClient", IdParams, ServerStatusResult>;
+using ServerAuthenticateProc = rfl::rpc::Procedure<"Server.Authenticate", ServerAuthenticateParams, std::string>;
+
+using GeneralGetRpcCommandsProc = rfl::rpc::Procedure<"General.GetRPCCommands", rfl::Nothing, GetRpcCommandsResult>;
+
+using ControlApi =
+    rfl::rpc::Group<ClientGetStatusProc, ClientSetVolumeProc, ClientSetLatencyProc, ClientSetNameProc, GroupGetStatusProc, GroupSetNameProc, GroupSetMuteProc,
+                    GroupSetStreamProc, GroupSetClientsProc, StreamControlProc, StreamSetPropertyProc, StreamAddStreamProc, StreamRemoveStreamProc,
+                    ServerGetRpcVersionProc, ServerGetStatusProc, ServerDeleteClientProc, ServerAuthenticateProc, GeneralGetRpcCommandsProc>;
+
+/// Encodes an outgoing JSON-RPC 2.0 notification via rfl::rpc::jsonrpc.
+template <class Payload>
+std::string encodeNotification(std::string method, const Payload& payload)
+{
+    return rfl::rpc::jsonrpc::encode_notification(std::move(method), payload);
+}
+
+/// Property value variant for Stream.SetProperty.
+using StreamPropertyValue = std::variant<LoopStatus, bool, int16_t, float>;
+
+/// Backend abstraction decoupling RPC routing/validation from Server internals for testability.
+class ControlBackend
 {
 public:
-    /// Description of the request
-    struct Description
+    using StreamResultHandler = std::function<void(const snapcast::ErrorCode& ec)>;
+
+    virtual ~ControlBackend() = default;
+
+    virtual const ServerSettings& getSettings() const = 0;
+    virtual void updateClientSettings(const ClientInfoPtr& client) = 0;
+    virtual void assignClientStream(const std::string& client_id, const std::string& stream_id) = 0;
+    virtual void clearClientStream(const std::string& client_id) = 0;
+    virtual bool hasStream(const std::string& id) const = 0;
+    virtual std::string addStream(const std::string& uri) = 0;
+    virtual bool removeStream(const std::string& id) = 0;
+    virtual rfl::json::Raw getStreamsRaw() const = 0;
+    virtual void streamControl(const std::string& stream_id, const std::string& command, const std::optional<float>& value, StreamResultHandler&& handler) = 0;
+    virtual void streamSetProperty(const std::string& stream_id, const std::string& property, const StreamPropertyValue& value,
+                                   StreamResultHandler&& handler) = 0;
+};
+
+/// JSON-RPC 2.0 control plane router powered by rfl::rpc::Router and rfl::rpc::jsonrpc.
+class ControlRpc
+{
+public:
+    /// Callback invoked with the outgoing JSON-RPC response frame (empty for notifications)
+    /// and any outgoing notification frame to broadcast to other control sessions (empty if none).
+    using OnComplete = std::function<void(const std::string& response, const std::string& notification)>;
+
+    explicit ControlRpc(ControlBackend& backend);
+
+    /// Dispatch a raw JSON-RPC 2.0 frame (single request, notification, or batch array).
+    void handleMessage(const std::string& message, AuthInfo& authinfo, const OnComplete& on_complete) const;
+
+    /// Access underlying rfl::rpc::Router (e.g. for inspection/testing).
+    const rfl::rpc::Router<>& router() const noexcept
     {
-        /// Type of a value or parameter
-        enum class Type
-        {
-            string,  ///< string
-            number,  ///< integer
-            boolean, ///< bool
-            array,   ///< array
-            object,  ///< json object
-            null,    ///< null
-        };
+        return router_;
+    }
 
-        /// @return the string representation of @p type
-        std::string toString(Type type)
-        {
-            switch (type)
-            {
-                case Type::string:
-                    return "string";
-                case Type::number:
-                    return "number";
-                case Type::boolean:
-                    return "boolean";
-                case Type::array:
-                    return "array";
-                case Type::object:
-                    return "object";
-                case Type::null:
-                default:
-                    return "null";
-            }
-        };
+    /// Generate the structured rfl::rpc manifest JSON for Snapcast's ControlApi.
+    static std::string manifestJson(yyjson_write_flag flag = 0);
 
-        /// An RPC parameter
-        struct Parameter
-        {
-            std::string name;        ///< param name
-            Type type;               ///< param type (string, number, bool, array, object)
-            std::string description; ///< param description
-        };
+private:
+    struct MethodMetadata
+    {
+        std::string method;
+        bool requires_authentication = true;
+        bool requires_authorization = true;
+        RpcCommandDesc description;
 
-        /// The RPC command's resilt
-        struct Result
-        {
-            Type type = Type::null;  ///< result type (string, number, bool, array, object)
-            std::string description; ///< result description
-        };
-
-        /// c'tor
-        // NOLINTNEXTLINE
-        Description(std::string description, std::vector<Parameter> parameters = {}, Result result = {Type::null, ""})
-            : description(std::move(description)), parameters(std::move(parameters)), result(std::move(result))
-        {
-        }
-
-        /// Description
-        std::string description;
-        /// Parameters
-        std::vector<Parameter> parameters;
-        /// Return value
-        Result result;
-
-        /// @return description as json
-        Json toJson()
-        {
-            Json jres;
-            jres["description"] = description;
-            if (result.type != Type::null)
-                jres["return"] = {toString(result.type), result.description};
-            if (!parameters.empty())
-            {
-                Json jparams = Json::array();
-                for (const auto& parameter : parameters)
-                {
-                    Json jparam;
-                    jparam["parameter"] = parameter.name;
-                    jparam["description"] = parameter.description;
-                    jparam["type"] = toString(parameter.type);
-                    jparams.push_back(std::move(jparam));
-                }
-                jres["parameters"] = jparams;
-            }
-            return jres;
-        }
+        bool hasPermission(const AuthInfo& authinfo) const;
     };
 
-    // TODO: revise handler names
-    /// Response handler for json control requests, returning a @p response and/or a @p notification broadcast
-    using OnResponse = std::function<void(jsonrpcpp::entity_ptr response, jsonrpcpp::notification_ptr notification)>;
+    template <class Proc, class Fn>
+    void registerRpc(RpcCommandDesc desc, Fn&& handler, bool req_auth = true, bool req_authz = true);
 
-    /// No default c'tor
-    Request() = delete;
+    void registerMethods();
+    static rfl::rpc::Response makeInvalidParams(const std::string& detail);
+    static rfl::rpc::Response makeInternalError(const std::string& detail);
+    static std::optional<rfl::rpc::Response> checkAuth(const MethodMetadata& meta, const AuthInfo& authinfo);
+    static rfl::rpc::Response errorCodeToResponse(const snapcast::ErrorCode& ec);
+    static ClientInfoPtr findClient(const std::string& id);
+    static GroupPtr findGroup(const std::string& id);
+    ServerStatusDto getServerStatusDto() const;
 
-    /// c'tor
-    explicit Request(const Server& server, std::string method);
-
-    /// d'tor
-    virtual ~Request() = default;
-
-    /// Execute the Request
-    virtual void execute(const jsonrpcpp::request_ptr& request, AuthInfo& authinfo, const OnResponse& on_response) = 0;
-
-    /// @return description
-    virtual Description description() const = 0;
-
-    /// @return true if the user has the permission for the request
-    virtual bool hasPermission(const AuthInfo& authinfo) const;
-
-    /// @return user needs to be authenticated
-    virtual bool requiresAuthentication() const;
-    /// @return user needs authorization
-    virtual bool requiresAuthorization() const;
-
-    /// @return the name of the method
-    const std::string& method() const;
-
-protected:
-    /// @return the server's stream server
-    const StreamServer& getStreamServer() const;
-    /// @return the server's stream manager
-    StreamManager& getStreamManager() const;
-    /// @return server settings
-    const ServerSettings& getSettings() const;
-
-private:
-    /// the server
-    const Server& server_;
-    /// the command
-    std::string method_;
-    /// the ressource
-    std::string ressource_;
+    ControlBackend& backend_;
+    rfl::rpc::Router<> router_;
+    std::vector<MethodMetadata> metadata_;
 };
 
-
-/// Control request factory
-class ControlRequestFactory
-{
-public:
-    /// c'tor
-    explicit ControlRequestFactory(const Server& server);
-    /// @return Request instance to handle @p method
-    std::shared_ptr<Request> getRequest(const std::string& method) const;
-
-private:
-    /// storage for all available requests
-    std::map<std::string, std::shared_ptr<Request>> request_map_;
-};
-
-
-
-/// Base for "Client." requests
-class ClientRequest : public Request
-{
-public:
-    /// c'tor
-    ClientRequest(const Server& server, const std::string& method);
-
-protected:
-    /// update the client that is referenced in the @p request
-    void updateClient(const jsonrpcpp::request_ptr& request);
-
-    /// @return the client referenced in the request
-    static ClientInfoPtr getClient(const jsonrpcpp::request_ptr& request);
-};
-
-
-/// Base for "Client.GetStatus" requests
-class ClientGetStatusRequest : public ClientRequest
-{
-public:
-    /// c'tor
-    explicit ClientGetStatusRequest(const Server& server);
-    void execute(const jsonrpcpp::request_ptr& request, AuthInfo& authinfo, const OnResponse& on_response) override;
-    Description description() const override;
-};
-
-
-/// Base for "Client.SetVolume" requests
-class ClientSetVolumeRequest : public ClientRequest
-{
-public:
-    /// c'tor
-    explicit ClientSetVolumeRequest(const Server& server);
-    void execute(const jsonrpcpp::request_ptr& request, AuthInfo& authinfo, const OnResponse& on_response) override;
-    Description description() const override;
-};
-
-
-/// Base for "Client.SetLatency" requests
-class ClientSetLatencyRequest : public ClientRequest
-{
-public:
-    /// c'tor
-    explicit ClientSetLatencyRequest(const Server& server);
-    void execute(const jsonrpcpp::request_ptr& request, AuthInfo& authinfo, const OnResponse& on_response) override;
-    Description description() const override;
-};
-
-
-/// Base for "Client.SetName" requests
-class ClientSetNameRequest : public ClientRequest
-{
-public:
-    /// c'tor
-    explicit ClientSetNameRequest(const Server& server);
-    void execute(const jsonrpcpp::request_ptr& request, AuthInfo& authinfo, const OnResponse& on_response) override;
-    Description description() const override;
-};
-
-
-
-/// Base for "Group." requests
-class GroupRequest : public Request
-{
-public:
-    /// c'tor
-    GroupRequest(const Server& server, const std::string& method);
-
-protected:
-    /// @return the group referenced in the request
-    static GroupPtr getGroup(const jsonrpcpp::request_ptr& request);
-};
-
-
-/// "Group.GetStatus" request
-class GroupGetStatusRequest : public GroupRequest
-{
-public:
-    /// c'tor
-    explicit GroupGetStatusRequest(const Server& server);
-    void execute(const jsonrpcpp::request_ptr& request, AuthInfo& authinfo, const OnResponse& on_response) override;
-    Description description() const override;
-};
-
-
-/// "Group.SetName" request
-class GroupSetNameRequest : public GroupRequest
-{
-public:
-    /// c'tor
-    explicit GroupSetNameRequest(const Server& server);
-    void execute(const jsonrpcpp::request_ptr& request, AuthInfo& authinfo, const OnResponse& on_response) override;
-    Description description() const override;
-};
-
-
-/// "Group.SetMute" request
-class GroupSetMuteRequest : public GroupRequest
-{
-public:
-    /// c'tor
-    explicit GroupSetMuteRequest(const Server& server);
-    void execute(const jsonrpcpp::request_ptr& request, AuthInfo& authinfo, const OnResponse& on_response) override;
-    Description description() const override;
-};
-
-
-/// "Group.SetStream" request
-class GroupSetStreamRequest : public GroupRequest
-{
-public:
-    /// c'tor
-    explicit GroupSetStreamRequest(const Server& server);
-    void execute(const jsonrpcpp::request_ptr& request, AuthInfo& authinfo, const OnResponse& on_response) override;
-    Description description() const override;
-};
-
-
-/// "Group.SetClients" request
-class GroupSetClientsRequest : public GroupRequest
-{
-public:
-    /// c'tor
-    explicit GroupSetClientsRequest(const Server& server);
-    void execute(const jsonrpcpp::request_ptr& request, AuthInfo& authinfo, const OnResponse& on_response) override;
-    Description description() const override;
-};
-
-
-
-/// Base for "Stream." requests
-class StreamRequest : public Request
-{
-public:
-    /// c'tor
-    StreamRequest(const Server& server, const std::string& method);
-
-protected:
-    /// @return the stream referenced in the request
-    static PcmStreamPtr getStream(const StreamManager& stream_manager, const jsonrpcpp::request_ptr& request);
-    /// @return the stream id referenced in the request
-    static std::string getStreamId(const jsonrpcpp::request_ptr& request);
-};
-
-
-/// "Stream.Control" request
-class StreamControlRequest : public StreamRequest
-{
-public:
-    /// c'tor
-    explicit StreamControlRequest(const Server& server);
-    void execute(const jsonrpcpp::request_ptr& request, AuthInfo& authinfo, const OnResponse& on_response) override;
-    Description description() const override;
-};
-
-
-/// "Stream.SetProperty" request
-class StreamSetPropertyRequest : public StreamRequest
-{
-public:
-    /// c'tor
-    explicit StreamSetPropertyRequest(const Server& server);
-    void execute(const jsonrpcpp::request_ptr& request, AuthInfo& authinfo, const OnResponse& on_response) override;
-    Description description() const override;
-};
-
-
-/// "Stream.AddStream" request
-class StreamAddRequest : public StreamRequest
-{
-public:
-    /// c'tor
-    explicit StreamAddRequest(const Server& server);
-    void execute(const jsonrpcpp::request_ptr& request, AuthInfo& authinfo, const OnResponse& on_response) override;
-    Description description() const override;
-};
-
-
-/// "Stream.RemoveStream" request
-class StreamRemoveRequest : public StreamRequest
-{
-public:
-    /// c'tor
-    explicit StreamRemoveRequest(const Server& server);
-    void execute(const jsonrpcpp::request_ptr& request, AuthInfo& authinfo, const OnResponse& on_response) override;
-    Description description() const override;
-};
-
-
-
-/// "Server.GetRPCVersion" request
-class ServerGetRpcVersionRequest : public Request
-{
-public:
-    /// c'tor
-    explicit ServerGetRpcVersionRequest(const Server& server);
-    void execute(const jsonrpcpp::request_ptr& request, AuthInfo& authinfo, const OnResponse& on_response) override;
-    Description description() const override;
-};
-
-
-/// "Server.GetStatus" request
-class ServerGetStatusRequest : public Request
-{
-public:
-    /// c'tor
-    explicit ServerGetStatusRequest(const Server& server);
-    void execute(const jsonrpcpp::request_ptr& request, AuthInfo& authinfo, const OnResponse& on_response) override;
-    Description description() const override;
-};
-
-
-/// "Server.DeleteClient" request
-class ServerDeleteClientRequest : public Request
-{
-public:
-    /// c'tor
-    explicit ServerDeleteClientRequest(const Server& server);
-    void execute(const jsonrpcpp::request_ptr& request, AuthInfo& authinfo, const OnResponse& on_response) override;
-    Description description() const override;
-};
-
-
-/// "Server.Authenticate" request
-class ServerAuthenticateRequest : public Request
-{
-public:
-    /// c'tor
-    explicit ServerAuthenticateRequest(const Server& server);
-    void execute(const jsonrpcpp::request_ptr& request, AuthInfo& authinfo, const OnResponse& on_response) override;
-    Description description() const override;
-
-    bool requiresAuthentication() const override
-    {
-        return false;
-    }
-
-    bool requiresAuthorization() const override
-    {
-        return false;
-    }
-};
-
-
-#if 0
-/// "Server.GetToken" request
-class ServerGetTokenRequest : public Request
-{
-public:
-    /// c'tor
-    explicit ServerGetTokenRequest(const Server& server);
-    void execute(const jsonrpcpp::request_ptr& request, AuthInfo& authinfo, const OnResponse& on_response) override;
-};
-#endif
-
-
-/// "General.GetRpcCommands" request
-class GeneralGetRpcCommands : public Request
-{
-public:
-    /// c'tor
-    explicit GeneralGetRpcCommands(const Server& server);
-    void execute(const jsonrpcpp::request_ptr& request, AuthInfo& authinfo, const OnResponse& on_response) override;
-    Description description() const override;
-
-    /// Set available @p requests
-    void setCommands(std::vector<std::shared_ptr<Request>> requests);
-
-    bool requiresAuthentication() const override
-    {
-        return true;
-    }
-
-    bool requiresAuthorization() const override
-    {
-        return false;
-    }
-
-private:
-    std::vector<std::shared_ptr<Request>> requests_;
-};
+} // namespace snapcast::rpc

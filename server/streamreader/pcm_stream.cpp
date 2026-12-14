@@ -139,9 +139,86 @@ std::string PcmStream::getCodec() const
 }
 
 
-void PcmStream::onControlRequest(const jsonrpcpp::Request& request)
+namespace detail
 {
-    LOG(INFO, LOG_TAG) << "Request: " << request.method() << ", id: " << request.id() << ", params: " << request.params().to_json() << "\n";
+
+struct PluginLogParams
+{
+    std::string severity;
+    std::string message;
+};
+
+struct PluginControlCmdParams
+{
+    std::string command;
+};
+
+struct PluginPositionArg
+{
+    float position = 0.0f;
+};
+
+struct PluginSetPositionParams
+{
+    std::string command;
+    PluginPositionArg params;
+};
+
+struct PluginOffsetArg
+{
+    float offset = 0.0f;
+};
+
+struct PluginSeekParams
+{
+    std::string command;
+    PluginOffsetArg params;
+};
+
+struct PluginSetShuffleParams
+{
+    bool shuffle = false;
+};
+
+struct PluginSetLoopStatusParams
+{
+    std::string loopStatus;
+};
+
+struct PluginSetVolumeParams
+{
+    uint16_t volume = 0;
+};
+
+struct PluginSetMuteParams
+{
+    bool mute = false;
+};
+
+struct PluginSetRateParams
+{
+    float rate = 1.0f;
+};
+
+} // namespace detail
+
+namespace
+{
+
+using namespace detail;
+
+template <class T>
+rfl::json::Raw toRawJson(const T& value)
+{
+    return rfl::json::Raw::from_trusted_string(rfl::json::write(value));
+}
+
+} // namespace
+
+void PcmStream::onControlRequest(const PluginRequest& request)
+{
+    LOG(INFO, LOG_TAG) << "Request: " << request.method << ", id: " << request.id.str() << ", params: " << (request.params ? request.params->str() : "null")
+                       << "\n";
 }
 
 
@@ -152,11 +229,11 @@ void PcmStream::pollProperties()
     {
         if (auto self = me.lock(); !ec && self)
         {
-            stream_ctrl_->command({++req_id_, "Plugin.Stream.Player.GetProperties"}, [this, self](const jsonrpcpp::Response& response)
+            stream_ctrl_->command({rfl::rpc::RequestId(++req_id_), "Plugin.Stream.Player.GetProperties"}, [this, self](const PluginResponse& response)
             {
-                LOG(INFO, LOG_TAG) << "Response for Plugin.Stream.Player.GetProperties: " << response.to_json() << "\n";
-                if (response.error().code() == 0)
-                    setProperties(Properties(response.result()));
+                LOG(INFO, LOG_TAG) << "Response for Plugin.Stream.Player.GetProperties: " << (response.result ? response.result->str() : "null") << "\n";
+                if (!response.error.has_value() && response.result.has_value())
+                    setProperties(Properties(json::parse(response.result->str())));
             });
             pollProperties();
         }
@@ -164,38 +241,43 @@ void PcmStream::pollProperties()
 }
 
 
-void PcmStream::onControlNotification(const jsonrpcpp::Notification& notification)
+void PcmStream::onControlNotification(const PluginNotification& notification)
 {
     try
     {
-        LOG(DEBUG, LOG_TAG) << "Notification method: " << notification.method() << ", params: " << notification.params().to_json() << "\n";
-        if (notification.method() == "Plugin.Stream.Player.Properties")
+        LOG(DEBUG, LOG_TAG) << "Notification method: " << notification.method << ", params: " << (notification.params ? notification.params->str() : "null")
+                            << "\n";
+        if (notification.method == "Plugin.Stream.Player.Properties")
         {
             LOG(DEBUG, LOG_TAG) << "Received properties notification\n";
-            setProperties(Properties(notification.params().to_json()));
+            if (notification.params.has_value())
+                setProperties(Properties(json::parse(notification.params->str())));
         }
-        else if (notification.method() == "Plugin.Stream.Ready")
+        else if (notification.method == "Plugin.Stream.Ready")
         {
             LOG(DEBUG, LOG_TAG) << "Plugin is ready\n";
-            stream_ctrl_->command({++req_id_, "Plugin.Stream.Player.GetProperties"}, [this, self = shared_from_this()](const jsonrpcpp::Response& response)
+            stream_ctrl_->command({rfl::rpc::RequestId(++req_id_), "Plugin.Stream.Player.GetProperties"},
+                                  [this, self = shared_from_this()](const PluginResponse& response)
             {
-                LOG(INFO, LOG_TAG) << "Response for Plugin.Stream.Player.GetProperties: " << response.to_json() << "\n";
-                if (response.error().code() == 0)
-                    setProperties(Properties(response.result()));
+                LOG(INFO, LOG_TAG) << "Response for Plugin.Stream.Player.GetProperties: " << (response.result ? response.result->str() : "null") << "\n";
+                if (!response.error.has_value() && response.result.has_value())
+                    setProperties(Properties(json::parse(response.result->str())));
             });
 
             // TODO: Add capabilities or settings?
             // {"jsonrpc": "2.0", "method": "Plugin.Stream.Ready", "params": {"pollProperties": 10, "responseTimeout": 5}}
             // pollProperties();
         }
-        else if (notification.method() == "Plugin.Stream.Log")
+        else if (notification.method == "Plugin.Stream.Log")
         {
-            std::string severity = notification.params().get("severity");
-            std::string message = notification.params().get("message");
-            LOG(INFO, LOG_TAG) << "Plugin log - severity: " << severity << ", message: " << message << "\n";
+            if (notification.params.has_value())
+            {
+                if (auto log_params = rfl::json::read<PluginLogParams>(notification.params->str()); log_params)
+                    LOG(INFO, LOG_TAG) << "Plugin log - severity: " << log_params->severity << ", message: " << log_params->message << "\n";
+            }
         }
         else
-            LOG(WARNING, LOG_TAG) << "Received unknown notification method: '" << notification.method() << "'\n";
+            LOG(WARNING, LOG_TAG) << "Received unknown notification method: '" << notification.method << "'\n";
     }
     catch (const std::exception& e)
     {
@@ -245,12 +327,12 @@ void PcmStream::start()
     {
         // clang-format off
         stream_ctrl_->start(getId(), server_settings_,
-        [me = weak_from_this()](const jsonrpcpp::Notification& notification)
+        [me = weak_from_this()](const PluginNotification& notification)
         {
             if (auto self = me.lock())
                 self->onControlNotification(notification);
         },
-        [me = weak_from_this()](const jsonrpcpp::Request& request)
+        [me = weak_from_this()](const PluginRequest& request)
         {
             if (auto self = me.lock())
                 self->onControlRequest(request);
@@ -409,7 +491,7 @@ void PcmStream::setShuffle(bool shuffle, ResultHandler&& handler)
     LOG(DEBUG, LOG_TAG) << "setShuffle: " << shuffle << "\n";
     if (!properties_.can_control)
         return handler({ControlErrc::can_control_is_false});
-    sendRequest("Plugin.Stream.Player.SetProperty", {"shuffle", shuffle}, std::move(handler));
+    sendRequest("Plugin.Stream.Player.SetProperty", toRawJson(PluginSetShuffleParams{.shuffle = shuffle}), std::move(handler));
 }
 
 
@@ -418,7 +500,7 @@ void PcmStream::setLoopStatus(LoopStatus status, ResultHandler&& handler)
     LOG(DEBUG, LOG_TAG) << "setLoopStatus: " << status << "\n";
     if (!properties_.can_control)
         return handler({ControlErrc::can_control_is_false});
-    sendRequest("Plugin.Stream.Player.SetProperty", {"loopStatus", to_string(status)}, std::move(handler));
+    sendRequest("Plugin.Stream.Player.SetProperty", toRawJson(PluginSetLoopStatusParams{.loopStatus = to_string(status)}), std::move(handler));
 }
 
 
@@ -427,7 +509,7 @@ void PcmStream::setVolume(uint16_t volume, ResultHandler&& handler)
     LOG(DEBUG, LOG_TAG) << "setVolume: " << volume << "\n";
     if (!properties_.can_control)
         return handler({ControlErrc::can_control_is_false});
-    sendRequest("Plugin.Stream.Player.SetProperty", {"volume", volume}, std::move(handler));
+    sendRequest("Plugin.Stream.Player.SetProperty", toRawJson(PluginSetVolumeParams{.volume = volume}), std::move(handler));
 }
 
 
@@ -436,7 +518,7 @@ void PcmStream::setMute(bool mute, ResultHandler&& handler)
     LOG(DEBUG, LOG_TAG) << "setMute: " << mute << "\n";
     if (!properties_.can_control)
         return handler({ControlErrc::can_control_is_false});
-    sendRequest("Plugin.Stream.Player.SetProperty", {"mute", mute}, std::move(handler));
+    sendRequest("Plugin.Stream.Player.SetProperty", toRawJson(PluginSetMuteParams{.mute = mute}), std::move(handler));
 }
 
 
@@ -445,7 +527,7 @@ void PcmStream::setRate(float rate, ResultHandler&& handler)
     LOG(DEBUG, LOG_TAG) << "setRate: " << rate << "\n";
     if (!properties_.can_control)
         return handler({ControlErrc::can_control_is_false});
-    sendRequest("Plugin.Stream.Player.SetProperty", {"rate", rate}, std::move(handler));
+    sendRequest("Plugin.Stream.Player.SetProperty", toRawJson(PluginSetRateParams{.rate = rate}), std::move(handler));
 }
 
 
@@ -454,12 +536,8 @@ void PcmStream::setPosition(std::chrono::milliseconds position, ResultHandler&& 
     LOG(DEBUG, LOG_TAG) << "setPosition\n";
     if (!properties_.can_seek)
         return handler({ControlErrc::can_seek_is_false});
-    json params;
-    params["command"] = "setPosition";
-    json j;
-    j["position"] = position.count() / 1000.f;
-    params["params"] = j;
-    sendRequest("Plugin.Stream.Player.Control", params, std::move(handler));
+    sendRequest("Plugin.Stream.Player.Control",
+                toRawJson(PluginSetPositionParams{.command = "setPosition", .params = {.position = position.count() / 1000.f}}), std::move(handler));
 }
 
 
@@ -468,12 +546,8 @@ void PcmStream::seek(std::chrono::milliseconds offset, ResultHandler&& handler)
     LOG(DEBUG, LOG_TAG) << "seek\n";
     if (!properties_.can_seek)
         return handler({ControlErrc::can_seek_is_false});
-    json params;
-    params["command"] = "seek";
-    json j;
-    j["offset"] = offset.count() / 1000.f;
-    params["params"] = j;
-    sendRequest("Plugin.Stream.Player.Control", params, std::move(handler));
+    sendRequest("Plugin.Stream.Player.Control", toRawJson(PluginSeekParams{.command = "seek", .params = {.offset = offset.count() / 1000.f}}),
+                std::move(handler));
 }
 
 
@@ -482,7 +556,7 @@ void PcmStream::next(ResultHandler&& handler)
     LOG(DEBUG, LOG_TAG) << "next\n";
     if (!properties_.can_go_next)
         return handler({ControlErrc::can_go_next_is_false});
-    sendRequest("Plugin.Stream.Player.Control", {"command", "next"}, std::move(handler));
+    sendRequest("Plugin.Stream.Player.Control", toRawJson(PluginControlCmdParams{.command = "next"}), std::move(handler));
 }
 
 
@@ -491,7 +565,7 @@ void PcmStream::previous(ResultHandler&& handler)
     LOG(DEBUG, LOG_TAG) << "previous\n";
     if (!properties_.can_go_previous)
         return handler({ControlErrc::can_go_previous_is_false});
-    sendRequest("Plugin.Stream.Player.Control", {"command", "previous"}, std::move(handler));
+    sendRequest("Plugin.Stream.Player.Control", toRawJson(PluginControlCmdParams{.command = "previous"}), std::move(handler));
 }
 
 
@@ -500,7 +574,7 @@ void PcmStream::pause(ResultHandler&& handler)
     LOG(DEBUG, LOG_TAG) << "pause\n";
     if (!properties_.can_pause)
         return handler({ControlErrc::can_pause_is_false});
-    sendRequest("Plugin.Stream.Player.Control", {"command", "pause"}, std::move(handler));
+    sendRequest("Plugin.Stream.Player.Control", toRawJson(PluginControlCmdParams{.command = "pause"}), std::move(handler));
 }
 
 
@@ -509,7 +583,7 @@ void PcmStream::playPause(ResultHandler&& handler)
     LOG(DEBUG, LOG_TAG) << "playPause\n";
     if (!properties_.can_pause)
         return handler({ControlErrc::can_play_is_false});
-    sendRequest("Plugin.Stream.Player.Control", {"command", "playPause"}, std::move(handler));
+    sendRequest("Plugin.Stream.Player.Control", toRawJson(PluginControlCmdParams{.command = "playPause"}), std::move(handler));
 }
 
 
@@ -518,7 +592,7 @@ void PcmStream::stop(ResultHandler&& handler)
     LOG(DEBUG, LOG_TAG) << "stop\n";
     if (!properties_.can_control)
         return handler({ControlErrc::can_control_is_false});
-    sendRequest("Plugin.Stream.Player.Control", {"command", "stop"}, std::move(handler));
+    sendRequest("Plugin.Stream.Player.Control", toRawJson(PluginControlCmdParams{.command = "stop"}), std::move(handler));
 }
 
 
@@ -527,22 +601,37 @@ void PcmStream::play(ResultHandler&& handler)
     LOG(DEBUG, LOG_TAG) << "play\n";
     if (!properties_.can_play)
         return handler({ControlErrc::can_play_is_false});
-    sendRequest("Plugin.Stream.Player.Control", {"command", "play"}, std::move(handler));
+    sendRequest("Plugin.Stream.Player.Control", toRawJson(PluginControlCmdParams{.command = "play"}), std::move(handler));
 }
 
 
-void PcmStream::sendRequest(const std::string& method, const jsonrpcpp::Parameter& params, ResultHandler&& handler)
+void PcmStream::sendRequest(const std::string& method, std::optional<rfl::json::Raw> params, ResultHandler&& handler)
 {
     if (!stream_ctrl_)
         return handler({ControlErrc::can_not_control});
 
-    jsonrpcpp::Request req(++req_id_, method, params);
-    stream_ctrl_->command(req, [handler = std::move(handler)](const jsonrpcpp::Response& response)
+    PluginRequest req{.id = rfl::rpc::RequestId(++req_id_), .method = method, .params = std::move(params)};
+    stream_ctrl_->command(req, [handler = std::move(handler)](const PluginResponse& response)
     {
-        if (response.error().code() != 0)
-            handler({static_cast<ControlErrc>(response.error().code()), response.error().data()});
+        if (response.error.has_value() && response.error->code != 0)
+        {
+            std::string detail;
+            if (response.error->data.has_value())
+            {
+                if (auto s = rfl::json::read<std::string>(response.error->data->str()); s)
+                    detail = *s;
+                else if (response.error->data->str() != "null")
+                    detail = response.error->data->str();
+            }
+            if (!detail.empty())
+                handler({static_cast<ControlErrc>(response.error->code), std::move(detail)});
+            else
+                handler({static_cast<ControlErrc>(response.error->code)});
+        }
         else
+        {
             handler({ControlErrc::success});
+        }
     });
 }
 

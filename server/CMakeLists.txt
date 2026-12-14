@@ -31,7 +31,8 @@ set(SERVER_SOURCES
     streamreader/metadata.cpp
     streamreader/process_stream.cpp)
 
-set(SERVER_LIBRARIES ${CMAKE_THREAD_LIBS_INIT} ${ATOMIC_LIBRARY} common)
+set(SERVER_LIBRARIES ${CMAKE_THREAD_LIBS_INIT} ${ATOMIC_LIBRARY} common
+                     reflectcpp::reflectcpp)
 
 include_directories(${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/server)
 

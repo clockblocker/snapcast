@@ -25,10 +25,18 @@
 #include "common/utils/file_utils.hpp"
 
 // 3rd party headers
+#include <boost/asio/post.hpp>
 #include <boost/asio/read_until.hpp>
 
 // standard headers
 #include <memory>
+#include <sstream>
+
+#if __has_include(<yyjson.h>)
+#include <yyjson.h>
+#else
+#include <rfl/thirdparty/yyjson.h>
+#endif
 
 
 using namespace std;
@@ -38,95 +46,161 @@ namespace streamreader
 
 static constexpr auto LOG_TAG = "Script";
 
+namespace detail
+{
+
+// Separate no-params request envelope needed because rfl::rpc::jsonrpc::encode_request
+// only offers a 3-argument overload that always emits a "params" field.
+struct RequestNoParamsEnvelope
+{
+    rfl::Literal<"2.0"> jsonrpc{};
+    rfl::json::Raw id{};
+    std::string method{};
+};
+
+// Bidirectional JSON-RPC 2.0 frame struct needed because rfl::rpc::jsonrpc is
+// server-only and provides no client-side response decoder or peer demuxer.
+struct IncomingPluginFrame
+{
+    std::optional<std::string> jsonrpc = std::nullopt;
+    std::optional<rfl::json::Raw> id = std::nullopt;
+    std::optional<std::string> method = std::nullopt;
+    std::optional<rfl::json::Raw> params = std::nullopt;
+    std::optional<rfl::json::Raw> result = std::nullopt;
+    std::optional<PluginError> error = std::nullopt;
+};
+
+} // namespace detail
+
+namespace
+{
+
+using detail::IncomingPluginFrame;
+using detail::RequestNoParamsEnvelope;
+
+// Distinguishes `"result": null` (present JSON null) from absent `"result"`,
+// since std::optional<rfl::json::Raw> collapses JSON null into std::nullopt.
+bool hasResultKey(const std::string& json_str)
+{
+    yyjson_doc* doc = yyjson_read(json_str.data(), json_str.size(), 0);
+    if (!doc)
+        return false;
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    bool found = (root != nullptr) && yyjson_is_obj(root) && (yyjson_obj_get(root, "result") != nullptr);
+    yyjson_doc_free(doc);
+    return found;
+}
+
+} // namespace
+
+std::string encodePluginRequest(const PluginRequest& request)
+{
+    if (request.params.has_value())
+        return rfl::rpc::jsonrpc::encode_request(request.id, request.method, *request.params);
+    return rfl::json::write(RequestNoParamsEnvelope{
+        .jsonrpc = {},
+        .id = request.id.raw(),
+        .method = request.method,
+    });
+}
+
 
 StreamControl::StreamControl(const boost::asio::any_io_executor& executor) : executor_(executor) // NOLINT
 {
 }
 
 
-
 void StreamControl::start(const std::string& stream_id, const ServerSettings& server_setttings, OnNotification&& notification_handler,
                           OnRequest&& request_handler, OnLog&& log_handler)
 {
-    notification_handler_ = notification_handler;
-    request_handler_ = request_handler;
-    log_handler_ = log_handler;
+    notification_handler_ = std::move(notification_handler);
+    request_handler_ = std::move(request_handler);
+    log_handler_ = std::move(log_handler);
 
     doStart(stream_id, server_setttings);
 }
 
 
-void StreamControl::command(const jsonrpcpp::Request& request, OnResponse&& response_handler)
+void StreamControl::command(const PluginRequest& request, OnResponse&& response_handler)
 {
     // use strand to serialize commands sent from different threads
-    boost::asio::post(executor_, [this, request, response_handler]()
+    boost::asio::post(executor_, [this, request, response_handler = std::move(response_handler)]() mutable
     {
         if (response_handler)
-            request_callbacks_[request.id()] = response_handler;
+            request_callbacks_[request.id] = std::move(response_handler);
 
         doCommand(request);
     });
 }
 
 
-
-void StreamControl::onReceive(const std::string& json)
+void StreamControl::onReceive(const std::string& json_str)
 {
-    jsonrpcpp::entity_ptr entity(nullptr);
-    try
+    auto parsed = rfl::json::read<IncomingPluginFrame>(json_str);
+    if (!parsed)
     {
-        entity = jsonrpcpp::Parser::do_parse(json);
-        if (!entity)
+        LOG(ERROR, LOG_TAG) << "Failed to parse message: " << parsed.error().what() << "\n";
+        return;
+    }
+
+    auto& frame = *parsed;
+    if (!frame.jsonrpc.has_value() || *frame.jsonrpc != "2.0")
+    {
+        LOG(ERROR, LOG_TAG) << "Failed to parse message: missing or invalid jsonrpc version\n";
+        return;
+    }
+
+    if (frame.method.has_value() && !frame.method->empty())
+    {
+        if (!frame.id.has_value())
         {
-            LOG(ERROR, LOG_TAG) << "Failed to parse message\n";
-        }
-        else if (entity->is_notification())
-        {
-            jsonrpcpp::notification_ptr notification = dynamic_pointer_cast<jsonrpcpp::Notification>(entity);
-            notification_handler_(*notification);
-        }
-        else if (entity->is_request())
-        {
-            jsonrpcpp::request_ptr request = dynamic_pointer_cast<jsonrpcpp::Request>(entity);
-            request_handler_(*request);
-        }
-        else if (entity->is_response())
-        {
-            jsonrpcpp::response_ptr response = dynamic_pointer_cast<jsonrpcpp::Response>(entity);
-            LOG(INFO, LOG_TAG) << "Response: " << response->to_json() << ", id: " << response->id() << "\n";
-            // TODO: call request_callbacks_ on timeout with error
-            auto iter = request_callbacks_.find(response->id());
-            if (iter != request_callbacks_.end())
-            {
-                iter->second(*response);
-                request_callbacks_.erase(iter);
-            }
-            else
-            {
-                LOG(WARNING, LOG_TAG) << "No request found for response with id: " << response->id() << "\n";
-            }
+            if (notification_handler_)
+                notification_handler_(PluginNotification{.method = std::move(*frame.method), .params = std::move(frame.params)});
         }
         else
         {
-            LOG(WARNING, LOG_TAG) << "Not handling message: " << json << "\n";
+            if (request_handler_)
+                request_handler_(
+                    PluginRequest{.id = rfl::rpc::RequestId::from_raw(std::move(*frame.id)), .method = std::move(*frame.method), .params = std::move(frame.params)});
         }
+        return;
     }
-    catch (const jsonrpcpp::ParseErrorException& e)
+
+    if (frame.id.has_value() && (frame.result.has_value() || frame.error.has_value() || hasResultKey(json_str)))
     {
-        LOG(ERROR, LOG_TAG) << "Failed to parse message: " << e.what() << "\n";
+        auto req_id = rfl::rpc::RequestId::from_raw(std::move(*frame.id));
+        if (!frame.result.has_value() && !frame.error.has_value())
+            frame.result = rfl::json::Raw{};
+        PluginResponse response{
+            .id = req_id,
+            .result = std::move(frame.result),
+            .error = std::move(frame.error),
+        };
+        LOG(INFO, LOG_TAG) << "Response: " << json_str << ", id: " << response.id.str() << "\n";
+        // TODO: call request_callbacks_ on timeout with error
+        auto iter = request_callbacks_.find(response.id);
+        if (iter != request_callbacks_.end())
+        {
+            auto cb = std::move(iter->second);
+            request_callbacks_.erase(iter);
+            cb(response);
+        }
+        else
+        {
+            LOG(WARNING, LOG_TAG) << "No request found for response with id: " << response.id.str() << "\n";
+        }
+        return;
     }
-    catch (const std::exception& e)
-    {
-        LOG(ERROR, LOG_TAG) << "Failed to parse message: " << e.what() << "\n";
-    }
+
+    LOG(WARNING, LOG_TAG) << "Not handling message: " << json_str << "\n";
 }
 
 
 void StreamControl::onLog(std::string message)
 {
-    log_handler_(std::move(message));
+    if (log_handler_)
+        log_handler_(std::move(message));
 }
-
 
 
 ScriptStreamControl::ScriptStreamControl(const boost::asio::any_io_executor& executor, const std::filesystem::path& plugin_dir, std::string script,
@@ -142,7 +216,6 @@ ScriptStreamControl::ScriptStreamControl(const boost::asio::any_io_executor& exe
             throw SnapException("Control script not found: \"" + script_ + "\"");
     }
 }
-
 
 
 void ScriptStreamControl::doStart(const std::string& stream_id, const ServerSettings& server_setttings)
@@ -181,9 +254,9 @@ void ScriptStreamControl::doStart(const std::string& stream_id, const ServerSett
 }
 
 
-void ScriptStreamControl::doCommand(const jsonrpcpp::Request& request)
+void ScriptStreamControl::doCommand(const PluginRequest& request)
 {
-    std::string msg = request.to_json().dump() + "\n";
+    std::string msg = encodePluginRequest(request) + "\n";
     LOG(INFO, LOG_TAG) << "Sending request: " << msg;
     in_.write(msg.data(), msg.size());
     in_.flush();
@@ -231,5 +304,18 @@ void ScriptStreamControl::stdoutReadLine()
     });
 }
 
+
+// Distinguishes `"result": null` (present JSON null) from absent `"result"`,
+// since std::optional<rfl::json::Raw> collapses JSON null into std::nullopt.
+bool hasResultKey(const std::string& json_str)
+{
+    yyjson_doc* doc = yyjson_read(json_str.data(), json_str.size(), 0);
+    if (!doc)
+        return false;
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    bool found = (root != nullptr) && yyjson_is_obj(root) && (yyjson_obj_get(root, "result") != nullptr);
+    yyjson_doc_free(doc);
+    return found;
+}
 
 } // namespace streamreader

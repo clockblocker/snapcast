@@ -16,18 +16,23 @@ endif()
 # Make test executable
 set(TEST_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/test_main.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_rpc.cpp
     ${CMAKE_SOURCE_DIR}/common/stream_uri.cpp
     ${CMAKE_SOURCE_DIR}/common/base64.cpp
     ${CMAKE_SOURCE_DIR}/common/utils/string_utils.cpp
     ${CMAKE_SOURCE_DIR}/common/utils/file_utils.cpp
     ${CMAKE_SOURCE_DIR}/server/authinfo.cpp
+    ${CMAKE_SOURCE_DIR}/server/config.cpp
+    ${CMAKE_SOURCE_DIR}/server/control_requests.cpp
     # ${CMAKE_SOURCE_DIR}/server/jwt.cpp
     ${CMAKE_SOURCE_DIR}/server/streamreader/control_error.cpp
+    ${CMAKE_SOURCE_DIR}/server/streamreader/stream_control.cpp
     ${CMAKE_SOURCE_DIR}/server/streamreader/properties.cpp
     ${CMAKE_SOURCE_DIR}/server/streamreader/metadata.cpp)
 
 find_package(OpenSSL REQUIRED)
 
+include_directories(${CMAKE_SOURCE_DIR}/server)
 include_directories(SYSTEM ${Boost_INCLUDE_DIR})
 
 add_executable(snapcast_test ${TEST_SOURCES})
@@ -36,5 +41,6 @@ if(ANDROID)
   target_link_libraries(snapcast_test log)
 endif(ANDROID)
 
-target_link_libraries(snapcast_test OpenSSL::Crypto OpenSSL::SSL)
-target_link_libraries(snapcast_test Catch2::Catch2WithMain Catch2::Catch2)
+target_link_libraries(
+  snapcast_test OpenSSL::Crypto OpenSSL::SSL ${CMAKE_THREAD_LIBS_INIT}
+  reflectcpp::reflectcpp Catch2::Catch2WithMain Catch2::Catch2)

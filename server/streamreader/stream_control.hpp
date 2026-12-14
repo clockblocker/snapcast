@@ -19,7 +19,6 @@
 #pragma once
 
 // local headers
-#include "jsonrpcpp.hpp"
 #include "server_settings.hpp"
 
 // 3rd party headers
@@ -32,21 +31,58 @@
 #else
 #include <boost/process.hpp>
 #endif
+#include <rfl.hpp>
+#include <rfl/json.hpp>
+#include <rfl/rpc.hpp>
+#include <rfl/rpc/jsonrpc.hpp>
 
 // standard headers
 #include <filesystem>
+#include <functional>
 #include <map>
+#include <memory>
+#include <optional>
 #include <string>
 
 
 namespace bp = boost::process;
 
-using json = nlohmann::json;
-
-
 namespace streamreader
 {
 
+/// JSON-RPC 2.0 request exchanged with a stream control plugin.
+struct PluginRequest
+{
+    rfl::rpc::RequestId id;
+    std::string method;
+    std::optional<rfl::json::Raw> params = std::nullopt;
+};
+
+/// JSON-RPC 2.0 notification received from a stream control plugin.
+struct PluginNotification
+{
+    std::string method;
+    std::optional<rfl::json::Raw> params = std::nullopt;
+};
+
+/// JSON-RPC 2.0 error object received in a plugin response.
+struct PluginError
+{
+    int code = 0;
+    std::string message;
+    std::optional<rfl::json::Raw> data = std::nullopt;
+};
+
+/// JSON-RPC 2.0 response received from a stream control plugin.
+struct PluginResponse
+{
+    rfl::rpc::RequestId id;
+    std::optional<rfl::json::Raw> result = std::nullopt;
+    std::optional<PluginError> error = std::nullopt;
+};
+
+/// Encodes a PluginRequest as a JSON-RPC 2.0 wire string.
+std::string encodePluginRequest(const PluginRequest& request);
 
 /// Stream control base class
 /// Controls a stream via "command" (play, pause, next, ...)
@@ -55,11 +91,11 @@ class StreamControl
 {
 public:
     /// Request handler coming from the plugin
-    using OnRequest = std::function<void(const jsonrpcpp::Request& response)>;
+    using OnRequest = std::function<void(const PluginRequest& request)>;
     /// Notification handler coming from the plugin
-    using OnNotification = std::function<void(const jsonrpcpp::Notification& response)>;
+    using OnNotification = std::function<void(const PluginNotification& notification)>;
     /// Response handler coming from the plugin
-    using OnResponse = std::function<void(const jsonrpcpp::Response& response)>;
+    using OnResponse = std::function<void(const PluginResponse& response)>;
     /// Log handler coming from the plugin
     using OnLog = std::function<void(std::string message)>;
 
@@ -73,16 +109,16 @@ public:
                OnLog&& log_handler);
 
     /// Issue a command to the stream, calls abstract "doCommand"
-    void command(const jsonrpcpp::Request& request, OnResponse&& response_handler);
+    void command(const PluginRequest& request, OnResponse&& response_handler);
 
 protected:
     /// abstract "command" interface: send a json request to the plugin
-    virtual void doCommand(const jsonrpcpp::Request& request) = 0;
+    virtual void doCommand(const PluginRequest& request) = 0;
     /// abstract "start" interface: starts and initializes the plugin
     virtual void doStart(const std::string& stream_id, const ServerSettings& server_setttings) = 0;
 
     /// a @p json message has been received from the plugin
-    void onReceive(const std::string& json);
+    void onReceive(const std::string& json_str);
     /// a @p message log request has been received from the plugin
     void onLog(std::string message);
 
@@ -94,7 +130,7 @@ private:
     OnNotification notification_handler_;
     OnLog log_handler_;
 
-    std::map<jsonrpcpp::Id, OnResponse> request_callbacks_;
+    std::map<rfl::rpc::RequestId, OnResponse> request_callbacks_;
 };
 
 
@@ -110,7 +146,7 @@ public:
 
 private:
     /// Send a message to stdin of the process
-    void doCommand(const jsonrpcpp::Request& request) override;
+    void doCommand(const PluginRequest& request) override;
     void doStart(const std::string& stream_id, const ServerSettings& server_setttings) override;
 
     void stderrReadLine();
